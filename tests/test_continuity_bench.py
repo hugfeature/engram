@@ -64,24 +64,22 @@ def test_runs_are_deterministic(scenarios):
     assert r1["raw"] == r2["raw"]
 
 
-# --- The core invariant: SELECTIVE >= FULL > NONE ---
-
-def _mean_composite(scenarios, mode):
-    vals = [cb.run_scenario_mode(sc, mode, 0)["composite"] for sc in scenarios]
-    return sum(vals) / len(vals)
-
-
-def test_scripted_scenario_scores(scenarios):
-    none_c = _mean_composite(scenarios, "NONE")
-    sel_c = _mean_composite(scenarios, "SELECTIVE")
-    full_c = _mean_composite(scenarios, "FULL")
-
-    # This ordering checks the scripts. It cannot prove a behavioural effect.
-    assert sel_c > full_c, f"SELECTIVE ({sel_c:.3f}) should beat FULL ({full_c:.3f})"
-    # Both real-restore modes must crush the empty baseline.
-    assert full_c > none_c, f"FULL ({full_c:.3f}) should beat NONE ({none_c:.3f})"
-    # NONE should be clearly weak (sanity floor).
-    assert none_c < 0.5, f"NONE ({none_c:.3f}) unexpectedly high — baseline leaked context?"
+def test_same_action_scores_across_all_builtin_scenarios(scenarios):
+    """Changing the script must not be mistaken for a change in recovery."""
+    by_id = {}
+    for sc in scenarios:
+        by_id[sc["scenario_id"]] = {}
+        for mode in cb.RESTORE_MODES:
+            run = cb.run_scenario_mode(sc, mode, 0)
+            assert not cb.memory_error(run["observed"]["memory_check"])
+            assert run["observed"]["round_trip_mismatches"] == []
+            assert run["composite"] == run["by_script"][mode]["composite"]
+            by_id[sc["scenario_id"]][mode] = cb.aggregate([run])
+    control = cb.matched_controls(by_id, 1)
+    assert control["pairs"] == 2 * len(scenarios)
+    assert control["different"] == []
+    assert control["mean"]["SELECTIVE"] == control["mean"]["FULL"]
+    assert control["mean"]["FULL"]["SELECTIVE"] != control["mean"]["FULL"]["FULL"]
 
 
 def test_selective_recalls_failures_none_does_not(scenarios):
@@ -157,3 +155,76 @@ def test_no_checkpoint_fails_instead_of_scoring_an_empty_restore(monkeypatch):
     monkeypatch.setattr(cb, "handle_restore_checkpoint", lambda *a, **kw: {"error": "no_checkpoint"})
     with pytest.raises(RuntimeError, match="restore or memory recall failed"):
         cb.run_scenario_mode(sc, "FULL", 0)
+
+
+def test_matched_controls_detect_differences_hidden_by_equal_means():
+    def group(first, second):
+        return {"by_script": [
+            {k: {"composite": score, "raw": {"goal": score}} for k in cb.RESTORE_MODES}
+            for score in (first, second)
+        ]}
+    data = {"example": {"SELECTIVE": group(0, 1), "FULL": group(1, 0)}}
+    control = cb.matched_controls(data, 2)
+    assert control["mean"]["SELECTIVE"] == control["mean"]["FULL"]
+    assert len(control["different"]) == 4
+    with pytest.raises(ValueError, match="missing paired run"):
+        cb.matched_controls(data, 3)
+
+
+def test_memory_audit_handles_forced_failures_caps_and_same_count_substitutions():
+    inputs = [(i, {"content": str(i), "importance": 0.8}) for i in range(24)]
+    inputs[22] = (22, {"content": "failure", "importance": 0.1, "category": "failure"})
+    inputs[23] = (23, {"content": "noise", "importance": 0.1})
+
+    def recall(ids):
+        return [{"memory_id": i, "content": inputs[i][1]["content"],
+                 "importance": inputs[i][1]["importance"],
+                 "category": inputs[i][1].get("category", "fact")} for i in ids]
+
+    assert not cb.memory_error(cb.check_memories(inputs, recall(range(4, 24)), "FULL"))
+    assert not cb.memory_error(cb.check_memories(inputs, recall(range(13, 23)), "SELECTIVE"))
+    records = recall(range(14, 24))
+    records[1]["content"] = "changed"
+    records[2] = records[0].copy()
+    result = cb.check_memories(inputs, records, "SELECTIVE")
+    assert result["expected"] == result["received"] == 10
+    assert result["unexpected"] == [23]
+    assert result["missing"] == [13, 16]
+    assert result["duplicate"] == [14]
+    assert result["changed"] == [15]
+    assert cb.memory_error(result)
+
+
+def test_core_persists_early_recall_failure_and_withholds_comparison(monkeypatch, tmp_path):
+    restore = cb.handle_restore_checkpoint
+    calls = []
+
+    def substitute(*args, **kwargs):
+        result = restore(*args, **kwargs)
+        if not calls:
+            result["related_memories"][0]["memory_id"] = -100
+        calls.append(True)
+        return result
+
+    monkeypatch.setattr(cb, "handle_restore_checkpoint", substitute)
+    prefix = tmp_path / "audit"
+    monkeypatch.setattr(sys, "argv", ["core", "--scenarios", "a1_sigterm", "--mode", "selective",
+                                     "--runs", "2", "--out", str(prefix)])
+    with pytest.raises(SystemExit, match="memory mismatch"):
+        cb.main()
+    report = json.loads(prefix.with_suffix(".json").read_text())
+    failure, = report["memory_audit"]["failures"]
+    assert failure["run"] == 0 and failure["unexpected"] == [-100]
+    assert "matched_actions" not in report
+    assert "Comparison withheld" in prefix.with_suffix(".md").read_text()
+
+
+def test_requested_scenarios_must_all_exist():
+    with pytest.raises(ValueError, match="typo"):
+        cb.load_scenarios(["a1_sigterm", "typo"])
+
+
+def test_empty_script_cannot_get_a_perfect_score(scenarios):
+    bad = dict(scenarios[0], agent_replay={"NONE": []})
+    with pytest.raises(ValueError, match="invalid scripted actions"):
+        cb.run_scenario_mode(bad, "NONE", 0)

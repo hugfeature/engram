@@ -272,6 +272,16 @@ The harness uses temporary storage with the user event log and optional SQLite s
 | SELECTIVE | Checkpoint and up to 10 memories with importance ≥ 0.5 or category `failure` | 0.912 |
 | FULL | Checkpoint and up to 20 task memories | 0.791 |
 
+The report checks two questions separately.
+
+- **Did the right records return?** `memory_audit` compares each recall with the task records written before the database closed. Across 200 restores, all 470 returned entries (230 SELECTIVE, 240 FULL, counting repeats) matched the expected IDs, first 300 characters, categories and rounded importance. Missing, duplicate, substituted or changed entries invalidate the comparison. Live checks the same fields before calling the model.
+- **What changes when the actions stay fixed?** With `--mode all`, `matched_actions` scores both scripts against each restored state. Compare down each column. All five component scores and the composite matched across 200 pairs (20 scenarios × 5 repeats × 2 scripts). The scripts never read the recalled text.
+
+| Actual restore | SELECTIVE script | FULL script |
+| --- | --- | --- |
+| SELECTIVE | 0.912 | 0.791 |
+| FULL | 0.912 | 0.791 |
+
 **How to interpret the ordering.** The [scenarios](benchmark/continuity_scenarios) prescribe different actions for each mode. In `c1_retry_storm`, both restore modes recall four memories, but the FULL script repeats a failed timeout change and the SELECTIVE script avoids it. This difference comes from the script. Eight state-drift scenarios also substitute altered state for scoring *after* the database check. The composite tests the scoring rules and cannot establish which mode works better for a real agent.
 
 ### Continuity Benchmark — Live

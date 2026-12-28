@@ -201,3 +201,13 @@ def test_real_failure_record_is_visible_to_actor():
         {"component": "billing", "error": "clock skew", "fix": "use fake time"},
     ], "FULL")
     assert "billing" in prompt and "clock skew" in prompt and "use fake time" in prompt
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_restore_mismatch_is_invalid_before_any_model_call(monkeypatch, dry_run):
+    scenario, = core.load_scenarios(["a1_sigterm"])
+    observed = {"real_restore": True, "round_trip_mismatches": ["goal"]}
+    monkeypatch.setattr(core, "restore_package", lambda *_: ({}, [], [], observed))
+    row = live.run_live_one(scenario, "FULL", 0, None, None, dry_run)
+    assert row["status"] == "invalid" and row["calls"] == 0
+    assert row["redundant_exploration"] is None

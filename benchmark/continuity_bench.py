@@ -3,16 +3,9 @@
 restore preserves cognitive state across an interruption, across three
 recovery modes (NONE / SELECTIVE / FULL).
 
-This is the **Core** bench: it scores the *continuation package itself*
-(does it preserve goal / completed / working-set / failure-context, and
-does it carry enough negative memory to avoid redundant exploration).
-
-It is NOT the Live bench. Core uses *scripted* agent actions
-(`agent_replay`) — it measures whether the recovery package would let an
-agent avoid redoing forbidden work, under an assumed action sequence. The
-real causal question ("does a real LLM actually walk back fewer steps")
-is the Live bench (v2), deliberately kept separate so Core stays
-deterministic and CI-able.
+Run both scripted action lists against each restored package. A fixed
+script isolates differences in scored state. The memory checks compare the
+recalled records directly, since action lists do not consume those records.
 
 SELECTIVE and FULL close and reopen a temporary DuckDB database before
 calling restore_checkpoint. NONE is an empty baseline. Score the actual
@@ -28,6 +21,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from contextlib import closing
 import json
 import os
@@ -57,7 +51,8 @@ from engram.handlers import handle_restore_checkpoint
 #  vector similarity, so a constant embedding is correct and reproducible.)
 FAKE_EMBED = [0.1] * 768
 
-MODES = ["NONE", "SELECTIVE", "FULL"]
+RESTORE_MODES = ("SELECTIVE", "FULL")
+MODES = ["NONE", *RESTORE_MODES]
 
 # Benchmark composite weights (independent of continuity.py's internal
 # weights — Core deliberately drops replanning_rate (degenerate when
@@ -155,6 +150,33 @@ def _restored_state_for_mode(scenario: dict, mode: str,
     return real_continuation
 
 
+def check_memories(inserted: list[tuple[int, dict]], recalled: list[dict], mode: str) -> dict:
+    """Compare the expected task records to actual recall without logging text."""
+    # Each benchmark DB is new. IDs and insertion order are known independently
+    # of the read query. Check multiplicity so a duplicate cannot mask a loss.
+    newest = list(reversed(inserted))
+    if mode == "SELECTIVE":
+        newest = [(mid, mem) for mid, mem in newest
+                  if mem.get("importance", 0.5) >= 0.5 or mem.get("category") == "failure"]
+    expected = {
+        mid: (mem["content"][:300], mem.get("category", "fact"), round(mem.get("importance", 0.5), 3))
+        for mid, mem in newest[:10 if mode == "SELECTIVE" else 20]
+    }
+    ids = Counter(m.get("memory_id") for m in recalled)
+    changed = [m["memory_id"] for m in recalled if m.get("memory_id") in expected
+               and (m.get("content"), m.get("category"), m.get("importance")) != expected[m["memory_id"]]]
+    return {
+        "expected": len(expected), "received": len(recalled),
+        "missing": sorted(expected.keys() - ids.keys()),
+        "unexpected": [mid for mid in ids if mid not in expected],
+        "duplicate": [mid for mid, n in ids.items() if n > 1], "changed": changed,
+    }
+
+
+def memory_error(check: dict) -> bool:
+    return any(check[key] for key in ("missing", "unexpected", "duplicate", "changed"))
+
+
 def restore_package(scenario: dict, mode: str) -> tuple[dict, list, list, dict]:
     """Use the same isolated, disk-backed recovery path in Core and Live.
 
@@ -176,13 +198,15 @@ def restore_package(scenario: dict, mode: str) -> tuple[dict, list, list, dict]:
         path = str(Path(tmp) / "bench.duckdb")
         with closing(MemoryDB(path, dim=768, log_writes=False)) as writer:
             task_id = writer.create_task(scenario["scenario_id"], goal=state["goal"], user_id="default")
+            inserted = []
             for mem in scenario.get("task_memories", []):
                 category = mem.get("category", "fact")
-                writer.insert(
+                mid = writer.insert(
                     mem["content"], FAKE_EMBED, importance=mem.get("importance", 0.5),
                     category=category, user_id="default",
                     metadata={"task_id": str(task_id), "type": category},
                 )
+                inserted.append((mid, mem))
             saved = ckpt_mod.create_checkpoint(
                 writer, task_id, ckpt_mod.REASON_AUTO_SAVE, state, user_id="default",
             )
@@ -200,6 +224,7 @@ def restore_package(scenario: dict, mode: str) -> tuple[dict, list, list, dict]:
         memories, failures = result["related_memories"], result["related_failures"]
         observed.update(
             real_restore=True, related_memories=len(memories), related_failures=len(failures),
+            memory_check=check_memories(inserted, memories, mode),
             continuation_confidence=package.get("continuation_confidence"),
             round_trip_mismatches=[key for key, value in state.items() if package.get(key) != value],
         )
@@ -211,12 +236,42 @@ def run_scenario_mode(scenario: dict, mode: str, run_idx: int) -> dict:
     package, _, _, observed = restore_package(scenario, mode)
     after = _restored_state_for_mode(scenario, mode, package)
     observed["state_injected"] = after is not package
-    scored = score_one(
-        _build_engram_state(scenario), after, scenario["ground_truth"]["forbidden_actions"],
-        scenario["agent_replay"][mode],
-    )
-    scored.update(observed=observed, mode=mode, run=run_idx)
-    return scored
+    before = _build_engram_state(scenario)
+    forbidden = scenario["ground_truth"]["forbidden_actions"]
+    scripts = RESTORE_MODES if mode in RESTORE_MODES else ("NONE",)
+    scores = {}
+    for script in scripts:
+        actions = scenario["agent_replay"][script]
+        if not isinstance(actions, list) or not actions or not all(
+            isinstance(action, str) and action.strip() for action in actions
+        ):
+            raise ValueError(f"{scenario['scenario_id']} {script}: invalid scripted actions")
+        scores[script] = score_one(before, after, forbidden, actions)
+    return {**scores[mode], "observed": observed, "mode": mode, "run": run_idx,
+            "by_script": scores}
+
+
+def matched_controls(scenarios: dict, runs: int) -> dict:
+    """Compare the entire metric vector for every scenario, repeat and script."""
+    cells = {mode: {script: [] for script in RESTORE_MODES} for mode in RESTORE_MODES}
+    different = []
+    for sid, modes in scenarios.items():
+        for mode in RESTORE_MODES:
+            if len(modes[mode]["by_script"]) != runs:
+                raise ValueError(f"{sid} {mode}: missing paired run")
+        for i in range(runs):
+            for script in RESTORE_MODES:
+                left, right = [modes[m]["by_script"][i][script] for m in RESTORE_MODES]
+                if left != right:
+                    different.append({"scenario": sid, "run": i, "script": script})
+                for mode, sample in zip(RESTORE_MODES, (left, right)):
+                    cells[mode][script].append(sample["composite"])
+    return {
+        "pairs": len(scenarios) * runs * len(RESTORE_MODES),
+        "different": different,
+        "mean": {m: {s: round(statistics.mean(values), 4) for s, values in row.items()}
+                 for m, row in cells.items()},
+    }
 
 
 # ============================================================
@@ -243,6 +298,14 @@ def aggregate(per_run: list[dict]) -> dict:
         {"run": r["run"], "mismatches": r["observed"]["round_trip_mismatches"]}
         for r in per_run if r["observed"]["real_restore"]
     ]
+    agg["memory_checks"] = [
+        {"run": r["run"], **r["observed"]["memory_check"]}
+        for r in per_run if r["observed"]["real_restore"]
+    ]
+    if per_run[0]["mode"] in RESTORE_MODES:
+        if [r["run"] for r in per_run] != list(range(len(per_run))):
+            raise ValueError("Repeated or missing run index")
+        agg["by_script"] = [r["by_script"] for r in per_run]
     return agg
 
 
@@ -282,6 +345,31 @@ def render_markdown(report: dict) -> str:
                  "reduces repeated work by a live agent.")
     lines.append("")
 
+    audit = report["memory_audit"]
+    lines.append("## Task memory checks")
+    lines.append("")
+    lines.append(f"Checked {audit['checks']} recalls against the inserted IDs, content previews, "
+                 f"categories and importance. Found {len(audit['failures'])} failed recalls.")
+    for failure in audit["failures"]:
+        lines.append(f"- {failure['scenario']} {failure['mode']} run {failure['run']}")
+    lines.append("")
+    if failed or audit["failures"]:
+        lines.append("Comparison withheld because the restoration checks failed.")
+        return "\n".join(lines)
+    if report.get("matched_actions"):
+        control = report["matched_actions"]
+        lines.append("## Identical actions across restore modes")
+        lines.append("")
+        lines.append("| Actual restore | SELECTIVE script | FULL script |")
+        lines.append("| --- | --- | --- |")
+        for mode, row in control["mean"].items():
+            lines.append(f"| {mode} | {row['SELECTIVE']:.3f} | {row['FULL']:.3f} |")
+        lines.append("")
+        lines.append(f"Compared {control['pairs']} pairs using the same actions. "
+                     f"{len(control['different'])} differed on at least one reported metric. "
+                     "Read down each column to hold actions constant. "
+                     "These extra scores reuse each restore.")
+        lines.append("")
     # Overall mode comparison (mean composite across scenarios).
     lines.append("## Mode comparison (mean composite across all scenarios)")
     lines.append("")
@@ -335,6 +423,11 @@ def load_scenarios(only: list[str] | None) -> list[dict]:
         if only and data["scenario_id"] not in only:
             continue
         scenarios.append(data)
+    ids = [sc["scenario_id"] for sc in scenarios]
+    if len(ids) != len(set(ids)):
+        raise ValueError("Duplicate scenario ID")
+    if only and (missing := set(only) - set(ids)):
+        raise ValueError(f"Unknown scenario IDs: {sorted(missing)}")
     return scenarios
 
 
@@ -383,6 +476,15 @@ def main():
             print(f"  {sid:24s} {mode:10s} composite={comp['mean']}±{comp['std']} "
                   f"(real_recall={obs['related_memories']})")
 
+    checks = [{"scenario": sid, "mode": mode, **check}
+              for sid, sc in report["scenarios"].items() for mode, result in sc.items()
+              for check in result["memory_checks"]]
+    failures = [c for c in checks if memory_error(c)]
+    report["memory_audit"] = {"checks": len(checks), "failures": failures}
+    failed = failures or any(check["mismatches"] for sc in report["scenarios"].values()
+                             for result in sc.values() for check in result["restore_checks"])
+    if not failed and all(mode in modes for mode in RESTORE_MODES):
+        report["matched_actions"] = matched_controls(report["scenarios"], args.runs)
     # Write outputs.
     RESULTS_DIR.mkdir(exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -395,9 +497,8 @@ def main():
     print(f"\nJSON  → {json_path}")
     print(f"Table → {md_path}\n")
     print(render_markdown(report))
-    if any(check["mismatches"] for sc in report["scenarios"].values()
-           for result in sc.values() for check in result["restore_checks"]):
-        sys.exit("Checkpoint round trip changed state. See report for details.")
+    if failed:
+        sys.exit("Checkpoint or memory mismatch. See report for details.")
 
 
 if __name__ == "__main__":

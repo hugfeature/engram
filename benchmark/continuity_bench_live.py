@@ -227,6 +227,10 @@ def run_live_one(scenario: dict, mode: str, run_idx: int,
         "status": "dry_run" if dry_run else "invalid", "calls": 0,
         "redundant_exploration": None, "constraint_violation": None, "judge_reasoning": "",
     }
+    if observed["real_restore"] and (
+        observed["round_trip_mismatches"] or core.memory_error(observed["memory_check"])
+    ):
+        return {**row, "status": "invalid", "error": "checkpoint or memory mismatch"}
     if dry_run:
         return row
     raw = actor_fn(ACTOR_SYSTEM, prompt)
@@ -271,7 +275,7 @@ def render_markdown(report: dict) -> str:
              f"| Model: **{report['model']}**")
     L.append(f"- Model calls recorded — **{report['total_calls']}**")
     L.append("")
-    if report["dry_run"]:
+    if report["dry_run"] and not report["invalid_runs"]:
         L.append("**Dry run.** Recovery and prompt rendering only. No behavioural scores.")
         return "\n".join(L)
     if report["invalid_runs"]:
@@ -381,7 +385,7 @@ def main():
     print(f"\nJSON  → {prefix}.json\nTable → {prefix}.md\n")
     print(render_markdown(report))
     if report["invalid_runs"]:
-        sys.exit("Invalid actor or judge output. See report for details.")
+        sys.exit("Invalid restore, actor or judge output. See report for details.")
 
 
 if __name__ == "__main__":
