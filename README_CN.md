@@ -5,7 +5,7 @@
 [![PyPI](https://img.shields.io/pypi/v/mcp-engram)](https://pypi.org/project/mcp-engram/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
-[![Tests](https://img.shields.io/badge/tests-545%20passed-brightgreen)](https://github.com/hugfeature/engram)
+[![Check continuity](https://github.com/hugfeature/engram/actions/workflows/continuity.yml/badge.svg)](https://github.com/hugfeature/engram/actions/workflows/continuity.yml)
 
 > Engram 让 Claude Code、Cursor、OpenHands 拥有**可恢复执行**能力 ——
 > 上下文坍塌、中断、会话终止后，恢复 Agent 的工作状态，接着做，不从零开始。
@@ -254,69 +254,47 @@ LoCoMo 衡量的是**检索**质量。但 Engram 真正的职责是**恢复**—
 
 ### 连续性基准（Core）
 
-LoCoMo 告诉你记忆是否**找得到**,但不告诉你一次**恢复**好不好。跨会话连续性没有现成的标准基准,所以 Engram 自带一套。
-
-**它回答的问题:** 给定一次中断,继续包（continuation package）能否让下一个 agent 在**不重做被禁止的工作**的前提下接手——而且选择性恢复是否真的比把全量历史灌回去更好?
+关闭数据库后再打开，下一次会话还能找回原来的目标、进度和约束吗？
 
 ```bash
 python benchmark/continuity_bench.py --mode all --runs 5 --seed 42
 ```
 
-**20 个场景 × 3 种恢复模式 × 5 次 = 300 次评测。** 完全确定性（std = 0）。
+[Core 基准](benchmark/continuity_bench.py)包含 20 个场景，每个场景用 3 种模式各跑 5 次，共 300 次。在 Python 3.12 和 DuckDB 2.0.1 的一次本地验证中，**200 次恢复的 8 个字段全部与写入时一致**。其余 100 次使用空白对照。
 
-| 恢复模式      | 综合分 | 冗余探索 | 是什么 |
-| ------------- | ------ | -------- | ------ |
-| `NONE`        | 0.282  | 0.20     | 空包(失忆基线) |
-| **`SELECTIVE`** | **0.912** | **1.00** | 真实 Engram 恢复(importance ≥ 0.5 + 失败记忆) |
-| `FULL`        | 0.791  | 0.52     | 全量任务历史(上下文污染基线) |
+每次恢复都先关闭写入连接，再用新连接打开同一个 DuckDB 文件。逐项核对目标、已完成事项、进行中事项、阻塞项、建议下一步、禁止重做事项、必须保留的约束和工作集。JSON 报告的 `restore_checks` 保留每轮差异。即使重试成功，出现过字段差异的整次评测仍以非零状态退出。
 
-**`SELECTIVE` 胜过 `FULL`** —— 独立复现了 Letta [Recovery-Bench](https://www.letta.com/blog/recovery-bench) 的上下文污染结论(其 `--message-mode full/summary/none` 正对应 Engram 的 `memory_restore_mode`)。两个真实恢复模式保存的**结构状态完全相同**,差距全部落在**冗余探索**上——`FULL` 把过期的失败路径重新喂回去,agent 又走了一遍。
+实验使用临时数据库，关闭用户事件日志和可选的 SQLite 存储。这里验证的是正常关闭后重开数据库的恢复能力。进程崩溃、系统信号和真实模型行为需要另外验证。
 
-场景覆盖三轴:**A — 中断类型**(SIGTERM、崩溃、上下文溢出、工具超时、网络故障、会话重启、长空闲、跨天暂停)、**B — 状态漂移**(目标突变、分支切换、依赖升级 scope 膨胀、工具权限变更、工作区清空)、**C — 失败召回**(重试风暴、人类交接、记忆污染、planner 重启)。
+| 模式 | 输入 | 脚本综合分 |
+| --- | --- | --- |
+| NONE | 空白起点 | 0.282 |
+| SELECTIVE | 检查点及最多 10 条重要度 ≥ 0.5 或类别为 `failure` 的记忆 | 0.912 |
+| FULL | 检查点及最多 20 条任务记忆 | 0.791 |
 
-#### 给评测者 —— 诚实的边界
+报告将两项检查分开记录。
 
-这是 **Core** 基准,评的是**继续包本身**,不是真实 agent 行为:
+- **召回的记忆对不对？** `memory_audit` 逐次对照关闭数据库前写入的记录。200 次恢复共召回 470 条记忆（含重复轮次，SELECTIVE 230 条，FULL 240 条），ID、正文前 300 个字符、类别及保留三位小数的重要度均符合预期。遗漏、重复、替换或内容变化会使对比失效。Live 在调用模型前也执行这些检查。
+- **固定后续动作，得分还会不同吗？** 用 `--mode all` 运行时，`matched_actions` 会对每份恢复状态分别套用两套脚本。沿表格每一列比较，200 组对照（20 个场景 × 5 轮 × 2 套脚本）的五项分数和综合分均相同。脚本本身不读取召回的记忆正文。
 
-- **脚本化动作。** 恢复后的 agent 动作是每个场景声明好的（`agent_replay`）,不是真 LLM 跑出来的。Core 衡量的是「在假设的动作序列下,这个包能否让 agent 避免重做禁止项」。
-- **结构指标是回归守卫。** `build_continuation` 在记忆模式分流之前执行,所以三档的目标/已完成/工作集完全相同(~1.0)。它们证明包忠实保存了 checkpoint,不是区分三档的判别器。
-- **`redundant_exploration` 才是判别器**,由失败记忆是否被召回(真实、随模式变化)+ 脚本动作共同驱动。
-- **只有 `SELECTIVE` 是真实的 `restore_checkpoint`。** `NONE`/`FULL` 是构造基线。`observed.related_memories` 列记录每档**真实**召回了多少——Core 中唯一完全真实的信号。
-- 真正的因果问题(*真实 agent 是否真的少走弯路?*)是 **Live 基准(v2)**,刻意分开,让 Core 保持确定性、可进 CI。
+| 实际恢复模式 | SELECTIVE 脚本 | FULL 脚本 |
+| --- | --- | --- |
+| SELECTIVE | 0.912 | 0.791 |
+| FULL | 0.912 | 0.791 |
 
-不变式 `SELECTIVE > FULL > NONE` 由 CI 守护(`tests/test_continuity_bench.py`)——任何让 Engram 恢复质量退化的改动都会让构建失败。
+**分数为什么会拉开？** [场景文件](benchmark/continuity_scenarios)预设了每种模式接下来的动作。例如 `c1_retry_storm` 中，两种恢复模式都召回 4 条记忆，FULL 的脚本又尝试了一次已经失败的超时调整，SELECTIVE 的脚本避开了它。另有 8 个场景在数据库核对完成后注入状态变化。综合分能检验评分规则，无法据此判定哪种恢复策略能让真实 Agent 少走弯路。
 
-Core 综合分权重(独立于工具内指标):目标 0.20 · 已完成 0.20 · 工作集 0.15 · 失败上下文 0.20 · **冗余 0.25**(最重——最贴近「少走弯路」)。运行时 `evaluate_continuity` 工具暴露相关的 6 维评分:目标保持度 · 行动一致性 · 失败记忆召回率 · 工作集稳定度 · 重规划率 · 冗余探索率。
+### 连续性基准（Live）
 
-### 连续性基准 —— Live（v2）
+```bash
+python benchmark/continuity_bench_live.py --dry-run --runs 1
+```
 
-Core 在*脚本化*动作下打分。**Live** 闭合因果链:真实 LLM 仅凭**继续包**接手每个被中断的任务(它看不到禁止项清单),提出下一步动作,再由一个**独立的 judge** 对照 ground truth 打标。
+离线试跑只验证恢复和提示词渲染，模型调用次数为零，行为指标留空。按[运行脚本](benchmark/continuity_bench_live.py)配置模型服务并去掉 `--dry-run`，才会调用模型。执行角色提出 3 至 5 个动作，评审角色使用同一模型的另一条提示词，对照禁止事项和约束逐项判断。整个过程只评估提议，未执行这些动作。
 
+每个提议都要有一条对应的评审结论，包含两个布尔字段。漏评、重复评审或格式错误会使本轮无效。命令保存诊断信息，暂停模式对比并以非零状态退出。详见[验证用例](tests/test_continuity_bench_live.py)。
 
-- **Actor / judge 分离。** actor 只拿到渲染后的包;judge 拿到 actor 的动作 + ground truth（`forbidden_actions`、`must_preserve`）,标记每个重做 / 约束违反。同模型,不同 system prompt。
-- **待验证的假设:** 拿到 `FULL` 全量历史的真实 LLM,是否会被*勾引去重走*过期的失败路径,而 `SELECTIVE` 让它干净地恢复?
-- 设计上非确定性:报告 `--runs` 的均值 ± 标准差,**不**进 CI。复用 Core 场景数据集,Core 与 Live 直接可比。
-- `--dry-run` 跑通完整流程(真实 `restore_checkpoint`、prompt 渲染、judge 流水线)但不花 API 调用——用于离线验证 harness。
-
-#### 结果（3 个按轴代表的场景 × 3 模式 × 3 次）
-
-`redundant_exploration`(越高 = 越少重做禁止项):
-
-| 模型          | NONE  | SELECTIVE | FULL  |
-| ------------- | ----- | --------- | ----- |
-| DeepSeek-V3.2 | 0.956 | 1.000     | 1.000 |
-| GLM-5.1       | 1.000 | 1.000     | 1.000 |
-
-三档的真实召回数全程正确（NONE = 0、SELECTIVE ≈ 2.7、FULL = 3）。
-
-**诚实结论 —— Live *没有*复现 Core 的 `SELECTIVE > FULL` 差距,而这正是结果本身。** 两层解读:
-
-1. **一个弱但真实的因果信号。** 唯一低于 1.0 的是 DeepSeek 在*重试风暴*场景的 `NONE` 档(0.956):没有恢复包时,模型确实偶尔提出了接近已知坏路径的动作——这是脚本化的 Core 基准无法证明的。有包时则从不发生。
-2. **强模型能抵抗上下文污染。** Core 的 `SELECTIVE > FULL`(0.912 vs 0.791）来自*脚本化* agent——它会重走包里浮现的任何东西。真实前沿模型会自己过滤 `FULL` 历史,于是污染差距消失。Recovery-Bench 报告的效应需要**更弱的模型、更长的历史、或更刁钻的禁止项设计**才能暴露——这*正是* Recovery-Bench 用弱模型制造失败的原因。
-
-这把两个基准的边界划得很清楚:**Core 衡量包质量(与模型无关);Live 衡量真实 agent 行为(受模型能力干扰)。** Live 的负结果不削弱 Core——它界定了各自能下的结论范围。
-
-> Live harness 还逼出了一个真 bug:GLM-5.1 的 judge 返回的是裸 JSON 数组而非 `{"verdicts": [...]}`,导致首次运行崩溃。已修复(`normalize_judge_output` 兼容四种输出形状)并在 `tests/test_continuity_bench_live.py` 中加了回归守卫。
+过去三个场景的 Live 评测中，SELECTIVE 和 FULL 得分相同。旧版解析器可能把缺失的评审结果计为满分，历史成绩需按新规则重跑后再比较。
 
 Engram 还通过 `evaluate_continuity` 追踪 **运行时连续性指标**：目标保持度 · 行动一致性 · 失败记忆召回率 · 工作集稳定度 · 重规划率 · 冗余探索率。
 

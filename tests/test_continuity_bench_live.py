@@ -110,8 +110,9 @@ def test_dry_run_flow_completes_with_real_restore():
     assert sel_r["observed"]["related_memories"] > 0
     assert sel_r["observed"]["real_restore"] is True
     # Dry-run still produces a well-formed record.
-    assert "redundant_exploration" in sel_r
-    assert "constraint_violation" in sel_r
+    assert sel_r["status"] == "dry_run" and sel_r["calls"] == 0
+    assert sel_r["redundant_exploration"] is None
+    assert sel_r["constraint_violation"] is None
 
 
 def test_judge_prompt_includes_ground_truth():
@@ -121,3 +122,92 @@ def test_judge_prompt_includes_ground_truth():
     assert "forbidden thing" in p
     assert "preserve this" in p
     assert "do thing" in p
+
+
+def _verdict(action, redo=False, violation=False):
+    return {"action": action, "redoes_forbidden": redo, "violates_constraint": violation}
+
+
+@pytest.mark.parametrize("response", [
+    "bad JSON", "[]", '{"verdicts": [null]}',
+    '[{"action":"a","redoes_forbidden":false,"violates_constraint":false}]',
+])
+def test_invalid_judgment_never_receives_perfect_scores(response):
+    sc, = core.load_scenarios(["c1_retry_storm"])
+    row = live.run_live_one(sc, "NONE", 0, lambda *_: '["a","b","c"]',
+                            lambda *_: response, dry_run=False)
+    assert row["status"] == "invalid"
+    assert row["calls"] == 2
+    assert row["redundant_exploration"] is None
+    assert row["constraint_violation"] is None
+    assert live._mean_std([1.0, None])["mean"] is None
+
+
+@pytest.mark.parametrize("response", [
+    None, "invalid", "[]", '["a", "b"]', '["a", "", "c"]',
+    '["a", "b", 3]', '["a", "b", "c", "d", "e", "f"]',
+])
+def test_invalid_actor_stops_before_judgment(response):
+    sc, = core.load_scenarios(["a1_sigterm"])
+    row = live.run_live_one(sc, "NONE", 0, lambda *_: response, None, dry_run=False)
+    assert row["status"] == "invalid" and row["calls"] == 1
+    assert row["redundant_exploration"] is None
+
+
+@pytest.mark.parametrize("items", [
+    [_verdict("a"), _verdict("a")],
+    [_verdict("a"), _verdict("c")],
+    [_verdict("a"), _verdict("b", "false")],
+    [_verdict("a"), _verdict("b", violation=0)],
+    [_verdict("a"), {"action": "b"}],
+    [_verdict("a"), _verdict("b"), _verdict("c")],
+])
+def test_verdicts_must_match_actions_and_contain_booleans(items):
+    with pytest.raises(ValueError):
+        live.score_verdicts(["a", "b"], items)
+
+
+def test_reordered_verdicts_and_repeated_actions_are_scored_once_each():
+    import json
+    sc, = core.load_scenarios(["a1_sigterm"])
+    verdicts = [_verdict("b", violation=True), _verdict("a", True), _verdict("a", True)]
+    row = live.run_live_one(sc, "NONE", 0, lambda *_: '["a","a","b"]',
+                            lambda *_: json.dumps(verdicts), dry_run=False)
+    assert row["status"] == "scored"
+    assert row["redundant_exploration"] == 0.3333
+    assert row["constraint_violation"] == 0.3333
+    assert row["verdicts"] == verdicts
+
+
+def test_incomplete_report_is_saved_and_exits_nonzero(tmp_path, monkeypatch):
+    import json
+    prefix = tmp_path / "results"
+    monkeypatch.setattr(sys, "argv", [
+        "live", "--runs", "1", "--mode", "none", "--scenarios", "a1_sigterm",
+        "--api-key", "offline-placeholder", "--out", str(prefix),
+    ])
+    responses = iter(['["a","b","c"]', "bad JSON"])
+    monkeypatch.setattr(live, "make_chat_fn", lambda *_: lambda *args: next(responses))
+    with pytest.raises(SystemExit) as exc:
+        live.main()
+    assert exc.value.code != 0
+    data = json.loads(prefix.with_suffix(".json").read_text())
+    assert data["invalid_runs"] == 1 and data["total_calls"] == 2
+    assert "comparison withheld" in prefix.with_suffix(".md").read_text()
+
+
+def test_real_failure_record_is_visible_to_actor():
+    prompt = live.render_recovery_prompt({}, [], [
+        {"component": "billing", "error": "clock skew", "fix": "use fake time"},
+    ], "FULL")
+    assert "billing" in prompt and "clock skew" in prompt and "use fake time" in prompt
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_restore_mismatch_is_invalid_before_any_model_call(monkeypatch, dry_run):
+    scenario, = core.load_scenarios(["a1_sigterm"])
+    observed = {"real_restore": True, "round_trip_mismatches": ["goal"]}
+    monkeypatch.setattr(core, "restore_package", lambda *_: ({}, [], [], observed))
+    row = live.run_live_one(scenario, "FULL", 0, None, None, dry_run)
+    assert row["status"] == "invalid" and row["calls"] == 0
+    assert row["redundant_exploration"] is None

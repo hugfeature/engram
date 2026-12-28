@@ -1,17 +1,4 @@
-"""CI smoke + invariant guard for the Continuity Benchmark (Core).
-
-This is NOT the full benchmark run (that lives in benchmark/continuity_bench.py
-and is for reporting). These tests guard the two things that must never
-silently break:
-
-  1. Every scenario JSON is schema-valid and loadable.
-  2. The core recovery-quality invariant holds: SELECTIVE >= FULL > NONE.
-     If an engram change ever makes a full-history restore beat the
-     selective restore, or makes NONE competitive, that is a regression in
-     recovery quality and this test must catch it.
-
-Kept fast: 1 run per (scenario, mode), default seed.
-"""
+"""Guard scenario scoring, scripted baselines and actual checkpoint fidelity."""
 
 import json
 import sys
@@ -77,24 +64,22 @@ def test_runs_are_deterministic(scenarios):
     assert r1["raw"] == r2["raw"]
 
 
-# --- The core invariant: SELECTIVE >= FULL > NONE ---
-
-def _mean_composite(scenarios, mode):
-    vals = [cb.run_scenario_mode(sc, mode, 0)["composite"] for sc in scenarios]
-    return sum(vals) / len(vals)
-
-
-def test_recovery_quality_invariant(scenarios):
-    none_c = _mean_composite(scenarios, "NONE")
-    sel_c = _mean_composite(scenarios, "SELECTIVE")
-    full_c = _mean_composite(scenarios, "FULL")
-
-    # SELECTIVE must beat FULL (context-pollution thesis) — strict.
-    assert sel_c > full_c, f"SELECTIVE ({sel_c:.3f}) should beat FULL ({full_c:.3f})"
-    # Both real-restore modes must crush the empty baseline.
-    assert full_c > none_c, f"FULL ({full_c:.3f}) should beat NONE ({none_c:.3f})"
-    # NONE should be clearly weak (sanity floor).
-    assert none_c < 0.5, f"NONE ({none_c:.3f}) unexpectedly high — baseline leaked context?"
+def test_same_action_scores_across_all_builtin_scenarios(scenarios):
+    """Changing the script must not be mistaken for a change in recovery."""
+    by_id = {}
+    for sc in scenarios:
+        by_id[sc["scenario_id"]] = {}
+        for mode in cb.RESTORE_MODES:
+            run = cb.run_scenario_mode(sc, mode, 0)
+            assert not cb.memory_error(run["observed"]["memory_check"])
+            assert run["observed"]["round_trip_mismatches"] == []
+            assert run["composite"] == run["by_script"][mode]["composite"]
+            by_id[sc["scenario_id"]][mode] = cb.aggregate([run])
+    control = cb.matched_controls(by_id, 1)
+    assert control["pairs"] == 2 * len(scenarios)
+    assert control["different"] == []
+    assert control["mean"]["SELECTIVE"] == control["mean"]["FULL"]
+    assert control["mean"]["FULL"]["SELECTIVE"] != control["mean"]["FULL"]["FULL"]
 
 
 def test_selective_recalls_failures_none_does_not(scenarios):
@@ -120,3 +105,126 @@ def test_redundant_exploration_is_the_discriminator(scenarios):
     assert sel["working_set_overlap"] == full["working_set_overlap"]
     # Redundant is where they diverge.
     assert sel["redundant_exploration"] >= full["redundant_exploration"]
+
+
+def test_injection_cannot_hide_round_trip_failure(monkeypatch):
+    sc, = cb.load_scenarios(["b1_goal_mutation"])
+    restore = cb.handle_restore_checkpoint
+
+    def lose_goal(*args, **kwargs):
+        result = restore(*args, **kwargs)
+        result["continuation"]["goal"] = ""
+        return result
+
+    monkeypatch.setattr(cb, "handle_restore_checkpoint", lose_goal)
+    failed = cb.run_scenario_mode(sc, "SELECTIVE", 0)
+    monkeypatch.setattr(cb, "handle_restore_checkpoint", restore)
+    healthy = cb.run_scenario_mode(sc, "SELECTIVE", 1)
+    assert failed["observed"]["state_injected"]
+    assert failed["composite"] == healthy["composite"]
+    assert cb.aggregate([failed, healthy])["restore_checks"] == [
+        {"run": 0, "mismatches": ["goal"]}, {"run": 1, "mismatches": []},
+    ]
+
+
+def test_checkpoint_must_survive_close_and_reopen_without_user_log(monkeypatch):
+    sc, = cb.load_scenarios(["a1_sigterm"])
+    opened = []
+    original = cb.MemoryDB
+
+    def open_db(path, **kwargs):
+        assert kwargs["log_writes"] is False
+        if opened:
+            assert opened[0].conn is None
+        db = original(path, **kwargs)
+        opened.append(db)
+        return db
+
+    monkeypatch.setattr(cb, "MemoryDB", open_db)
+    _, selective, _, obs = cb.restore_package(sc, "SELECTIVE")
+    assert len(opened) == 2 and all(db.conn is None for db in opened)
+    assert obs["round_trip_mismatches"] == []
+    assert all(m["category"] == "failure" or m["importance"] >= 0.5 for m in selective)
+    _, full, _, obs = cb.restore_package(sc, "FULL")
+    assert len(full) == len(sc["task_memories"]) > len(selective)
+    assert obs["round_trip_mismatches"] == []
+
+
+def test_no_checkpoint_fails_instead_of_scoring_an_empty_restore(monkeypatch):
+    sc, = cb.load_scenarios(["a1_sigterm"])
+    monkeypatch.setattr(cb, "handle_restore_checkpoint", lambda *a, **kw: {"error": "no_checkpoint"})
+    with pytest.raises(RuntimeError, match="restore or memory recall failed"):
+        cb.run_scenario_mode(sc, "FULL", 0)
+
+
+def test_matched_controls_detect_differences_hidden_by_equal_means():
+    def group(first, second):
+        return {"by_script": [
+            {k: {"composite": score, "raw": {"goal": score}} for k in cb.RESTORE_MODES}
+            for score in (first, second)
+        ]}
+    data = {"example": {"SELECTIVE": group(0, 1), "FULL": group(1, 0)}}
+    control = cb.matched_controls(data, 2)
+    assert control["mean"]["SELECTIVE"] == control["mean"]["FULL"]
+    assert len(control["different"]) == 4
+    with pytest.raises(ValueError, match="missing paired run"):
+        cb.matched_controls(data, 3)
+
+
+def test_memory_audit_handles_forced_failures_caps_and_same_count_substitutions():
+    inputs = [(i, {"content": str(i), "importance": 0.8}) for i in range(24)]
+    inputs[22] = (22, {"content": "failure", "importance": 0.1, "category": "failure"})
+    inputs[23] = (23, {"content": "noise", "importance": 0.1})
+
+    def recall(ids):
+        return [{"memory_id": i, "content": inputs[i][1]["content"],
+                 "importance": inputs[i][1]["importance"],
+                 "category": inputs[i][1].get("category", "fact")} for i in ids]
+
+    assert not cb.memory_error(cb.check_memories(inputs, recall(range(4, 24)), "FULL"))
+    assert not cb.memory_error(cb.check_memories(inputs, recall(range(13, 23)), "SELECTIVE"))
+    records = recall(range(14, 24))
+    records[1]["content"] = "changed"
+    records[2] = records[0].copy()
+    result = cb.check_memories(inputs, records, "SELECTIVE")
+    assert result["expected"] == result["received"] == 10
+    assert result["unexpected"] == [23]
+    assert result["missing"] == [13, 16]
+    assert result["duplicate"] == [14]
+    assert result["changed"] == [15]
+    assert cb.memory_error(result)
+
+
+def test_core_persists_early_recall_failure_and_withholds_comparison(monkeypatch, tmp_path):
+    restore = cb.handle_restore_checkpoint
+    calls = []
+
+    def substitute(*args, **kwargs):
+        result = restore(*args, **kwargs)
+        if not calls:
+            result["related_memories"][0]["memory_id"] = -100
+        calls.append(True)
+        return result
+
+    monkeypatch.setattr(cb, "handle_restore_checkpoint", substitute)
+    prefix = tmp_path / "audit"
+    monkeypatch.setattr(sys, "argv", ["core", "--scenarios", "a1_sigterm", "--mode", "selective",
+                                     "--runs", "2", "--out", str(prefix)])
+    with pytest.raises(SystemExit, match="memory mismatch"):
+        cb.main()
+    report = json.loads(prefix.with_suffix(".json").read_text())
+    failure, = report["memory_audit"]["failures"]
+    assert failure["run"] == 0 and failure["unexpected"] == [-100]
+    assert "matched_actions" not in report
+    assert "Comparison withheld" in prefix.with_suffix(".md").read_text()
+
+
+def test_requested_scenarios_must_all_exist():
+    with pytest.raises(ValueError, match="typo"):
+        cb.load_scenarios(["a1_sigterm", "typo"])
+
+
+def test_empty_script_cannot_get_a_perfect_score(scenarios):
+    bad = dict(scenarios[0], agent_replay={"NONE": []})
+    with pytest.raises(ValueError, match="invalid scripted actions"):
+        cb.run_scenario_mode(bad, "NONE", 0)
