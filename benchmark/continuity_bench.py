@@ -14,19 +14,10 @@ real causal question ("does a real LLM actually walk back fewer steps")
 is the Live bench (v2), deliberately kept separate so Core stays
 deterministic and CI-able.
 
-Honest boundaries (also printed in every report):
-  * Only SELECTIVE runs a *real* engram restore_checkpoint. NONE / FULL are
-    constructed baselines (empty package / full-history package).
-  * `build_continuation` runs before the mode gate, so the structural
-    fields (goal/completed/working_set/must_not_redo) are IDENTICAL across
-    modes. Structural metrics therefore act as REGRESSION GUARDS (~1.0,
-    proving the package faithfully preserves the checkpoint), not as the
-    discriminator between modes.
-  * The mode discriminator is `redundant_exploration`, driven by whether
-    failure memories are recalled (SELECTIVE/FULL recall them, NONE does
-    not) + the scripted `agent_replay`.
-  * `observed.related_memories` records what each mode REALLY recalled from
-    engram — the only fully-real (non-scripted) signal in Core.
+SELECTIVE and FULL close and reopen a temporary DuckDB database before
+calling restore_checkpoint. NONE is an empty baseline. Score the actual
+round trip separately from any injected state and scripted actions.
+Changing the scripts can change the ordering without changing recovery.
 
 Usage:
     python benchmark/continuity_bench.py --mode all --runs 5 --seed 42
@@ -37,6 +28,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import json
 import os
 import random
@@ -163,71 +155,68 @@ def _restored_state_for_mode(scenario: dict, mode: str,
     return real_continuation
 
 
-def run_scenario_mode(scenario: dict, mode: str, run_idx: int) -> dict:
-    """Run one scenario under one recovery mode, once.
+def restore_package(scenario: dict, mode: str) -> tuple[dict, list, list, dict]:
+    """Use the same isolated, disk-backed recovery path in Core and Live.
 
-    Each run uses an isolated temp DB so writes never collide and the run
-    is fully reproducible.
+    log_writes=False keeps benchmark traffic out of the user's event log,
+    maintenance jobs and optional SQLite state store. This exercises the
+    DuckDB checkpoint path, not a process crash or event-log recovery.
     """
+    if mode not in MODES:
+        raise ValueError(f"Unknown recovery mode: {mode}")
+    observed = {
+        "related_memories": 0, "related_failures": 0, "continuation_confidence": None,
+        "real_restore": False, "round_trip_mismatches": None,
+    }
+    if mode == "NONE":
+        return {}, [], [], observed
+
+    state = _build_engram_state(scenario)
     with tempfile.TemporaryDirectory() as tmp:
-        db = MemoryDB(str(Path(tmp) / "bench.duckdb"), dim=768)
-        graph = MemoryGraph(str(Path(tmp) / "bench.json"))
-
-        # 1) Replay Agent A's work into engram (real writes).
-        state = _build_engram_state(scenario)
-        task_id = db.create_task(
-            scenario["scenario_id"], goal=state["goal"], user_id="default",
-        )
-        for mem in scenario.get("task_memories", []):
-            db.insert(
-                mem["content"], FAKE_EMBED,
-                importance=mem.get("importance", 0.5),
-                category=mem.get("category", "fact"),
-                user_id="default",
-                metadata={"task_id": str(task_id), "type": mem.get("category", "fact")},
+        path = str(Path(tmp) / "bench.duckdb")
+        with closing(MemoryDB(path, dim=768, log_writes=False)) as writer:
+            task_id = writer.create_task(scenario["scenario_id"], goal=state["goal"], user_id="default")
+            for mem in scenario.get("task_memories", []):
+                category = mem.get("category", "fact")
+                writer.insert(
+                    mem["content"], FAKE_EMBED, importance=mem.get("importance", 0.5),
+                    category=category, user_id="default",
+                    metadata={"task_id": str(task_id), "type": category},
+                )
+            saved = ckpt_mod.create_checkpoint(
+                writer, task_id, ckpt_mod.REASON_AUTO_SAVE, state, user_id="default",
             )
 
-        # 2) Real checkpoint at interruption time.
-        ckpt_mod.create_checkpoint(
-            db, task_id, ckpt_mod.REASON_AUTO_SAVE, state, user_id="default",
-        )
-
-        # 3) Recovery.
-        observed = {"related_memories": 0, "related_failures": 0,
-                    "continuation_confidence": None, "real_restore": False}
-
-        if mode == "NONE":
-            # Constructed baseline: empty recovery package. The agent gets
-            # nothing → before_state for scoring is an empty package.
-            real_continuation = {
-                "goal": "", "completed": [], "in_progress": [],
-                "preferred_next": [], "must_not_redo": [],
-                "must_preserve": [], "working_set": {},
-            }
-        else:
-            # SELECTIVE / FULL: REAL engram restore.
+        with closing(MemoryDB(path, dim=768, log_writes=False)) as reader:
             result = handle_restore_checkpoint(
-                db, graph, task_id=task_id, memory_restore_mode=mode,
+                reader, MemoryGraph(str(Path(tmp) / "bench.json")),
+                task_id=task_id, memory_restore_mode=mode,
             )
-            real_continuation = result.get("continuation", {})
-            observed["real_restore"] = True
-            observed["related_memories"] = len(result.get("related_memories", []))
-            observed["related_failures"] = len(result.get("related_failures", []))
-            observed["continuation_confidence"] = real_continuation.get(
-                "continuation_confidence")
+        if (result.get("task_id") != task_id or result.get("version") != saved["version"]
+                or result.get("memory_restore_mode") != mode or not result.get("memory_filter_applied")
+                or not isinstance(result.get("continuation"), dict)):
+            raise RuntimeError(f"{scenario['scenario_id']} {mode}: checkpoint restore or memory recall failed")
+        package = result["continuation"]
+        memories, failures = result["related_memories"], result["related_failures"]
+        observed.update(
+            real_restore=True, related_memories=len(memories), related_failures=len(failures),
+            continuation_confidence=package.get("continuation_confidence"),
+            round_trip_mismatches=[key for key, value in state.items() if package.get(key) != value],
+        )
+        return package, memories, failures, observed
 
-        after_state = _restored_state_for_mode(scenario, mode, real_continuation)
 
-        # before_state = ground truth (what SHOULD have been preserved).
-        before_state = state
-        actions_taken = scenario.get("agent_replay", {}).get(mode, [])
-        forbidden = scenario.get("ground_truth", {}).get("forbidden_actions", [])
-
-        scored = score_one(before_state, after_state, forbidden, actions_taken)
-        scored["observed"] = observed
-        scored["mode"] = mode
-        scored["run"] = run_idx
-        return scored
+def run_scenario_mode(scenario: dict, mode: str, run_idx: int) -> dict:
+    """Keep actual checkpoint evidence separate from the scripted stress test."""
+    package, _, _, observed = restore_package(scenario, mode)
+    after = _restored_state_for_mode(scenario, mode, package)
+    observed["state_injected"] = after is not package
+    scored = score_one(
+        _build_engram_state(scenario), after, scenario["ground_truth"]["forbidden_actions"],
+        scenario["agent_replay"][mode],
+    )
+    scored.update(observed=observed, mode=mode, run=run_idx)
+    return scored
 
 
 # ============================================================
@@ -248,8 +237,12 @@ def aggregate(per_run: list[dict]) -> dict:
     agg = {"composite": _mean_std([r["composite"] for r in per_run])}
     for k in metric_keys:
         agg[k] = _mean_std([r["raw"][k] for r in per_run])
-    # observed signals — report the modal/last (deterministic across runs).
+    # Retain every mismatch, including a failure followed by a successful retry.
     agg["observed"] = per_run[-1]["observed"]
+    agg["restore_checks"] = [
+        {"run": r["run"], "mismatches": r["observed"]["round_trip_mismatches"]}
+        for r in per_run if r["observed"]["real_restore"]
+    ]
     return agg
 
 
@@ -268,11 +261,25 @@ def render_markdown(report: dict) -> str:
     total = len(report['scenarios']) * len(report['modes']) * report['runs']
     lines.append(f"- Total evaluations: **{total}**")
     lines.append("")
-    lines.append("> **Core bench.** Scores the continuation package itself under "
-                 "scripted agent actions. Only SELECTIVE is a real engram restore; "
-                 "NONE/FULL are constructed baselines. Structural metrics are "
-                 "regression guards (~1.0); `redundant_exploration` is the mode "
-                 "discriminator. Real causal behaviour is the Live bench (v2).")
+    checks = [
+        (sid, mode, check)
+        for sid, modes in report["scenarios"].items()
+        for mode, result in modes.items() for check in result["restore_checks"]
+    ]
+    failed = [(sid, mode, c) for sid, mode, c in checks if c["mismatches"]]
+    injected = sum(r["observed"]["state_injected"] for sc in report["scenarios"].values()
+                   for r in sc.values())
+    lines.append("## Checkpoint round trips")
+    lines.append("")
+    lines.append(f"Compared eight state fields after reopening DuckDB. "
+                 f"**{len(checks)} restores, {len(failed)} mismatches** before injection.")
+    for sid, mode, check in failed:
+        lines.append(f"- {sid} {mode} run {check['run']} — {', '.join(check['mismatches'])}")
+    lines.append("")
+    lines.append("SELECTIVE and FULL use real restores. NONE starts empty. "
+                 f"Scenario overrides replace the scoring input in {injected} scenario/mode pairs. "
+                 "The actions are scripted. The scores below cannot establish which mode "
+                 "reduces repeated work by a live agent.")
     lines.append("")
 
     # Overall mode comparison (mean composite across scenarios).
@@ -342,6 +349,8 @@ def main():
     ap.add_argument("--out", default=None, help="output path prefix (default: results/)")
     args = ap.parse_args()
 
+    if args.runs < 1:
+        ap.error("--runs must be positive")
     random.seed(args.seed)
     modes = MODES if args.mode == "all" else [args.mode.upper()]
     scenarios = load_scenarios(args.scenarios)
@@ -386,6 +395,9 @@ def main():
     print(f"\nJSON  → {json_path}")
     print(f"Table → {md_path}\n")
     print(render_markdown(report))
+    if any(check["mismatches"] for sc in report["scenarios"].values()
+           for result in sc.values() for check in result["restore_checks"]):
+        sys.exit("Checkpoint round trip changed state. See report for details.")
 
 
 if __name__ == "__main__":

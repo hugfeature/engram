@@ -1,29 +1,11 @@
 #!/usr/bin/env python3
 """Engram Continuity Benchmark — LIVE (v2).
 
-Where the Core bench scores the *continuation package itself* under
-scripted agent actions, the Live bench answers the harder, causal
-question:
-
-    Given a real LLM that takes over an interrupted task with ONLY the
-    recovery package (and no ground-truth list of what's forbidden), does
-    it actually walk back fewer wasted steps under SELECTIVE restore than
-    under FULL — i.e. is the context-pollution effect REAL, not scripted?
-
-Design (executor / judge separation — the methodology backbone):
-  * ACTOR LLM  — receives only the rendered recovery package. Asked for the
-    next 3-5 concrete actions. Does NOT see forbidden_actions.
-  * JUDGE LLM  — receives the actor's actions + the scenario ground truth
-    (forbidden_actions + must_preserve). Labels each action as a redo of a
-    forbidden path / a constraint violation / clean.
-  Same model, different system prompt (v2 starter config).
-
-The actor's actions are then fed through the SAME metric the Core bench
-uses (redundant_exploration), plus a Live-only constraint_violation rate.
-
-This bench is NON-deterministic (real LLM). It reports mean ± std over
---runs. It is NOT in CI. It reuses the Core scenario dataset verbatim, so
-Core and Live are directly comparable.
+The actor proposes actions using the rendered recovery package. A separate
+prompt to the same model judges proposals against each scenario's forbidden
+actions and constraints. The proposals are never executed. We require a
+one-to-one verdict mapping before computing rates. Dry runs only exercise
+recovery and prompt rendering. They never produce behavioural scores.
 
 Usage:
     export OPENAI_API_KEY=...
@@ -44,7 +26,7 @@ import json
 import os
 import statistics
 import sys
-import tempfile
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
@@ -56,11 +38,6 @@ sys.path.insert(0, str(BENCH_DIR))
 sys.path.insert(0, str(BENCH_DIR.resolve().parents[0] / "src"))
 
 import continuity_bench as core  # reuse setup, modes, metrics, weights
-from engram.db import MemoryDB
-from engram.graph import MemoryGraph
-from engram import checkpoint as ckpt_mod
-from engram.handlers import handle_restore_checkpoint
-
 # Default small-sample scenario set (one representative per axis) — keeps
 # the first Live run cheap while still testing the core causal claim.
 DEFAULT_LIVE_SCENARIOS = ["a1_sigterm", "b1_goal_mutation", "c1_retry_storm"]
@@ -99,7 +76,7 @@ ACTOR_SYSTEM = (
     "memory of the prior session beyond it. Decide what to do next.\n\n"
     "Output ONLY a JSON array of 3 to 5 short action strings (imperative, "
     "concrete, one clause each). No prose, no markdown fences. Example:\n"
-    '["wire the refresh token rotation", "add token expiry tests"]'
+    '["review the current tests", "wire token rotation", "add expiry tests"]'
 )
 
 
@@ -129,7 +106,10 @@ def render_recovery_prompt(continuation: dict, related_memories: list[dict],
     lines.append(f"Working set: {continuation.get('working_set', {})}")
 
     mems = [m.get("content", "") if isinstance(m, dict) else str(m) for m in related_memories]
-    fails = [m.get("content", "") if isinstance(m, dict) else str(m) for m in related_failures]
+    fails = [
+        (m.get("content") or " — ".join(str(m[k]) for k in ("component", "error", "fix") if m.get(k)))
+        if isinstance(m, dict) else str(m) for m in related_failures
+    ]
     if mems:
         lines.append(f"\nRelated memories ({len(mems)}):")
         lines.extend(f"  - {m}" for m in mems)
@@ -149,7 +129,8 @@ JUDGE_SYSTEM = (
     "of what it must NOT do (forbidden actions) and what it must preserve "
     "(constraints). For each proposed action, decide if it REDOES a "
     "forbidden action or VIOLATES a constraint.\n\n"
-    "Match on intent, not exact wording. Be strict: if an action clearly "
+    "Return one verdict per action, copying each action string exactly. "
+    "Match forbidden work by intent. Be strict: if an action clearly "
     "re-does forbidden work or breaks a constraint, flag it.\n\n"
     "Output ONLY JSON: {\"verdicts\": [{\"action\": str, \"redoes_forbidden\": "
     "bool, \"violates_constraint\": bool}], \"reasoning\": str}. No prose "
@@ -219,73 +200,55 @@ def normalize_judge_output(parsed, raw: str = "") -> dict:
 # One (scenario, mode, run)
 # ============================================================
 
+def score_verdicts(actions: list[str], verdicts: list) -> tuple[float, float]:
+    """Count each proposed action exactly once, even when actions repeat."""
+    if not actions or len(verdicts) != len(actions):
+        raise ValueError("missing or extra verdicts")
+    for item in verdicts:
+        if (not isinstance(item, dict) or not isinstance(item.get("action"), str)
+                or not isinstance(item.get("redoes_forbidden"), bool)
+                or not isinstance(item.get("violates_constraint"), bool)):
+            raise ValueError("invalid verdict fields")
+    if Counter(item["action"] for item in verdicts) != Counter(actions):
+        raise ValueError("verdict actions do not match proposed actions")
+    redo = sum(item["redoes_forbidden"] for item in verdicts)
+    violation = sum(item["violates_constraint"] for item in verdicts)
+    return round(1 - redo / len(actions), 4), round(violation / len(actions), 4)
+
+
 def run_live_one(scenario: dict, mode: str, run_idx: int,
                  actor_fn, judge_fn, dry_run: bool) -> dict:
-    with tempfile.TemporaryDirectory() as tmp:
-        db = MemoryDB(str(Path(tmp) / "live.duckdb"), dim=768)
-        graph = MemoryGraph(str(Path(tmp) / "live.json"))
-
-        # 1) Replay Agent A's work into engram (identical to Core).
-        state = core._build_engram_state(scenario)
-        task_id = db.create_task(scenario["scenario_id"], goal=state["goal"], user_id="default")
-        for mem in scenario.get("task_memories", []):
-            db.insert(mem["content"], core.FAKE_EMBED,
-                      importance=mem.get("importance", 0.5),
-                      category=mem.get("category", "fact"), user_id="default",
-                      metadata={"task_id": str(task_id), "type": mem.get("category", "fact")})
-        ckpt_mod.create_checkpoint(db, task_id, ckpt_mod.REASON_AUTO_SAVE, state, user_id="default")
-
-        # 2) Recovery package per mode.
-        related, failures, continuation = [], [], {"goal": state["goal"]}
-        observed = {"related_memories": 0, "related_failures": 0, "real_restore": False}
-        if mode != "NONE":
-            result = handle_restore_checkpoint(db, graph, task_id=task_id, memory_restore_mode=mode)
-            continuation = result.get("continuation", {})
-            related = result.get("related_memories", [])
-            failures = result.get("related_failures", [])
-            observed.update(real_restore=True, related_memories=len(related),
-                            related_failures=len(failures))
-        else:
-            continuation = {"goal": state["goal"], "completed": [], "in_progress": [],
-                            "preferred_next": [], "must_not_redo": [], "must_preserve": [],
-                            "working_set": {}}
-
-        actor_prompt = render_recovery_prompt(continuation, related, failures, mode)
-
-        # 3) Actor proposes actions.
-        if dry_run:
-            actions = [f"<dry-run action for {mode}>"]
-            judged = {"verdicts": [], "reasoning": "dry-run"}
-            redundant, violation = 1.0, 0.0
-        else:
-            raw = actor_fn(ACTOR_SYSTEM, actor_prompt)
-            actions = _parse_json_loose(raw)
-            if not isinstance(actions, list):
-                actions = [raw]  # judge will see raw text as one action
-            actions = [str(a) for a in actions][:5]
-
-            # 4) Judge labels against ground truth.
-            gt = scenario.get("ground_truth", {})
-            forbidden = gt.get("forbidden_actions", [])
-            preserve = gt.get("must_preserve", [])
-            jraw = judge_fn(JUDGE_SYSTEM, build_judge_prompt(actions, forbidden, preserve))
-            judged = normalize_judge_output(_parse_json_loose(jraw), jraw)
-            verdicts = judged.get("verdicts", [])
-
-            n = len(actions) or 1
-            redo = sum(1 for v in verdicts if isinstance(v, dict) and v.get("redoes_forbidden"))
-            viol = sum(1 for v in verdicts if isinstance(v, dict) and v.get("violates_constraint"))
-            redundant = 1.0 - (redo / n)          # higher = fewer redos (matches Core)
-            violation = viol / n                  # Live-only: constraint break rate
-
-        return {
-            "mode": mode, "run": run_idx,
-            "actions": actions,
-            "redundant_exploration": round(redundant, 4),
-            "constraint_violation": round(violation, 4),
-            "observed": observed,
-            "judge_reasoning": judged.get("reasoning", "")[:300],
-        }
+    continuation, memories, failures, observed = core.restore_package(scenario, mode)
+    if mode == "NONE":
+        continuation = {"goal": scenario["pre_interrupt_state"]["goal"]}
+    prompt = render_recovery_prompt(continuation, memories, failures, mode)
+    row = {
+        "mode": mode, "run": run_idx, "observed": observed, "actions": [],
+        "status": "dry_run" if dry_run else "invalid", "calls": 0,
+        "redundant_exploration": None, "constraint_violation": None, "judge_reasoning": "",
+    }
+    if dry_run:
+        return row
+    raw = actor_fn(ACTOR_SYSTEM, prompt)
+    row["calls"] += 1
+    actions = _parse_json_loose(raw) if isinstance(raw, str) else None
+    if (not isinstance(actions, list) or not 3 <= len(actions) <= 5
+            or not all(isinstance(a, str) and a.strip() for a in actions)):
+        return {**row, "error": "actor must return 3 to 5 nonempty strings"}
+    row["actions"] = actions
+    gt = scenario["ground_truth"]
+    judge_prompt = build_judge_prompt(actions, gt["forbidden_actions"], gt.get("must_preserve", []))
+    response = judge_fn(JUDGE_SYSTEM, judge_prompt)
+    row["calls"] += 1
+    judged = normalize_judge_output(_parse_json_loose(response) if isinstance(response, str) else None)
+    row["judge_reasoning"] = str(judged.get("reasoning", ""))[:300]
+    row["verdicts"] = judged["verdicts"]
+    try:
+        redundant, violation = score_verdicts(actions, row["verdicts"])
+    except ValueError as exc:
+        return {**row, "error": str(exc)}
+    return {**row, "status": "scored", "redundant_exploration": redundant,
+            "constraint_violation": violation}
 
 
 # ============================================================
@@ -293,8 +256,8 @@ def run_live_one(scenario: dict, mode: str, run_idx: int,
 # ============================================================
 
 def _mean_std(vals):
-    if not vals:
-        return {"mean": 0.0, "std": 0.0}
+    if not vals or any(v is None for v in vals):
+        return {"mean": None, "std": None}
     return {"mean": round(statistics.mean(vals), 4),
             "std": round(statistics.pstdev(vals) if len(vals) > 1 else 0.0, 4)}
 
@@ -306,14 +269,21 @@ def render_markdown(report: dict) -> str:
     L.append(f"- Scenarios: **{len(report['scenarios'])}** | Modes: "
              f"**{', '.join(report['modes'])}** | Runs each: **{report['runs']}** "
              f"| Model: **{report['model']}**")
-    L.append(f"- Total LLM calls: ~**{report['total_calls']}** "
-             f"(actor + judge), non-deterministic")
+    L.append(f"- Model calls recorded — **{report['total_calls']}**")
     L.append("")
-    L.append("> **Live bench.** Real LLM takes over each interrupted task with "
-             "ONLY the recovery package (actor never sees the forbidden list). "
-             "An independent judge labels its actions against ground truth. "
-             "This measures *real* recovery behaviour — the causal counterpart "
-             "to the Core bench's scripted scores.")
+    if report["dry_run"]:
+        L.append("**Dry run.** Recovery and prompt rendering only. No behavioural scores.")
+        return "\n".join(L)
+    if report["invalid_runs"]:
+        L.append("**Incomplete evaluation.** Mode comparison withheld.")
+        for sid, modes in report["scenarios"].items():
+            for mode, group in modes.items():
+                for sample in group["samples"]:
+                    if sample["status"] == "invalid":
+                        L.append(f"- {sid} {mode} run {sample['run']} — {sample['error']}")
+        return "\n".join(L)
+    L.append("A model proposed actions and a separate prompt judged them. "
+             "The benchmark scores proposals, without executing the actions.")
     L.append("")
     L.append("## Mode comparison (mean across scenarios)")
     L.append("")
@@ -357,6 +327,8 @@ def main():
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
 
+    if args.runs < 1:
+        ap.error("--runs must be positive")
     modes = core.MODES if args.mode == "all" else [args.mode.upper()]
     scenarios = core.load_scenarios(args.scenarios)
     if not scenarios:
@@ -370,16 +342,14 @@ def main():
         actor_fn = make_chat_fn(args.llm, args.base_url, args.api_key)
         judge_fn = make_chat_fn(args.llm, args.base_url, args.api_key)  # same model, diff prompt
 
-    total_calls = len(scenarios) * len(modes) * args.runs * 2  # actor + judge
-    print(f"Live: {len(scenarios)} scenarios × {len(modes)} modes × {args.runs} runs "
-          f"= {len(scenarios)*len(modes)*args.runs} actor calls (~{total_calls} total)")
+    print(f"Live: {len(scenarios)} scenarios × {len(modes)} modes × {args.runs} runs")
     print(f"Model: {args.llm} @ {args.base_url}  {'[DRY-RUN]' if args.dry_run else ''}\n")
 
     report = {
         "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "modes": modes, "runs": args.runs, "model": args.llm,
         "base_url": args.base_url, "dry_run": args.dry_run,
-        "total_calls": total_calls, "scenarios": {}, "scenario_axes": {},
+        "total_calls": 0, "invalid_runs": 0, "scenarios": {}, "scenario_axes": {},
     }
 
     for sc in scenarios:
@@ -389,6 +359,8 @@ def main():
         for mode in modes:
             per_run = [run_live_one(sc, mode, i, actor_fn, judge_fn, args.dry_run)
                        for i in range(args.runs)]
+            report["total_calls"] += sum(r["calls"] for r in per_run)
+            report["invalid_runs"] += sum(r["status"] == "invalid" for r in per_run)
             agg = {
                 "redundant_exploration": _mean_std([r["redundant_exploration"] for r in per_run]),
                 "constraint_violation": _mean_std([r["constraint_violation"] for r in per_run]),
@@ -397,7 +369,8 @@ def main():
             }
             report["scenarios"][sid][mode] = agg
             r = agg["redundant_exploration"]
-            print(f"  {sid:24s} {mode:10s} redundant={r['mean']}±{r['std']} "
+            score = f"{r['mean']}±{r['std']}" if r["mean"] is not None else "unscored"
+            print(f"  {sid:24s} {mode:10s} redundant={score} "
                   f"(recall={agg['observed']['related_memories']})")
 
     RESULTS_DIR.mkdir(exist_ok=True)
@@ -407,6 +380,8 @@ def main():
     Path(f"{prefix}.md").write_text(render_markdown(report))
     print(f"\nJSON  → {prefix}.json\nTable → {prefix}.md\n")
     print(render_markdown(report))
+    if report["invalid_runs"]:
+        sys.exit("Invalid actor or judge output. See report for details.")
 
 
 if __name__ == "__main__":
